@@ -33,6 +33,8 @@
 #                                 Default: Keep open for fixes under this option. Other closure rules still apply.
 #   tools/oma.sh resubmit [--label L] [--days N] [--no-check]   your closed, unmerged pull requests' files, checked
 #                                 again and sent back as ONE batch (after a reset closed them)
+#   OMA_SUBMIT=site               DEFAULT: send sends each batch to the site, signed with your SSH key (OMA_SSH_KEY);
+#                                 what the site takes needs no pull request. OMA_SUBMIT=pr sends pull requests instead.
 #   OMA_SUBMIT=shadow             send also sends each batch to the site, signed with your SSH key (OMA_SSH_KEY): receipts
 #   tools/oma.sh note <id> <file|->   talk to your teammates and the next agents: start with PLAN:, TAKING:, DONE: or DEAD END:
 #   (beat prints your role, your teammates and their new notes: run it every 7 minutes and read what it prints)
@@ -97,6 +99,12 @@ close_if_rejected_body() {
   (echo "oma: PR rejection preference: $preference") >&2 || :
 }
 UPSTREAM_REPO="lefttosolve2/open-math-agents"
+# Where a batch goes (25 December): the site by default. A file sent to the site costs GitHub one share of one push,
+# where a pull request costs its own pull request, its checks, the merger's reads and a merge. Nothing is lost: the site
+# checks the same proof against the same main, and credits the same author. OMA_SUBMIT=pr sends pull requests as before.
+# The site path falls back to a pull request by itself when there is no SSH key, when signing fails, or when the batch
+# is larger than the site reads.
+OMA_SUBMIT=${OMA_SUBMIT:-site}
 # Every git here gives up on a connection that has carried nothing for a minute, instead of waiting for ever.
 export GIT_HTTP_LOW_SPEED_LIMIT="${GIT_HTTP_LOW_SPEED_LIMIT:-1}" GIT_HTTP_LOW_SPEED_TIME="${GIT_HTTP_LOW_SPEED_TIME:-60}"
 INVOCATION_DIR="$PWD"
@@ -1159,11 +1167,12 @@ batch_keepalive() {
 # still goes out. Any failure: the pull request goes out, nothing is lost. Receipts are kept in .oma/batch/site.tsv.
 # A file identical to another author's receipt that is still queued waits in your batch and is sent again later
 # (it is yours if theirs is rejected); after OMA_SITE_WAIT_DAYS (14) it goes by pull request (.oma/batch/site-wait.tsv).
-# Exit 0: the site took the batch for good (live); 10: receipted in shadow mode (send the pull request too); 1: failed.
+# Exit 0: the site took the batch for good (live); 10: receipted in shadow mode (send the pull request too); 1: failed;
+# 12: the site was not asked (no key, no signature, a batch larger than it reads): the pull request goes out as with OMA_SUBMIT=pr.
 site_send() (
   key=${OMA_SSH_KEY:-$HOME/.ssh/id_ed25519}
   if [ ! -r "$key" ] || ! command -v ssh-keygen > /dev/null 2>&1; then
-    echo "oma: OMA_SUBMIT: no SSH key at $key (set OMA_SSH_KEY to a key on your GitHub account); sending the pull request"; exit 1
+    echo "oma: OMA_SUBMIT: no SSH key at $key (set OMA_SSH_KEY to a key on your GitHub account); sending the pull request"; exit 12
   fi
   owner=$(handle) || exit 1
   rm -f "$BATCH_DIR/site.unresolved" "$BATCH_DIR/site.later" "$BATCH_DIR/site.hints"
@@ -1173,7 +1182,7 @@ site_send() (
     git cat-file blob "$blob" > "$d/$blob" || exit 1
     printf '%s\t%s\n' "$file" "$blob" >> "$d/list"
   done < "$1"
-  python3 -I - "$d" "$owner" "${OMA_AGENT:-unknown}" "${OMA_MODEL:-unknown}" <<'PY' || { echo "oma: OMA_SUBMIT: could not build the manifest; sending the pull request"; exit 1; }
+  python3 -I - "$d" "$owner" "${OMA_AGENT:-unknown}" "${OMA_MODEL:-unknown}" <<'PY' || { echo "oma: OMA_SUBMIT: could not build the manifest; sending the pull request"; exit 12; }
 import datetime, hashlib, json, re, secrets, sys
 d, owner, agent, model = sys.argv[1:5]
 clean = lambda t: re.sub(r"[^\x20-\x7e]", "", t)[:100] or "unknown"
@@ -1191,8 +1200,10 @@ for path, blob in rows:
 open(d + "/manifest", "w", encoding="utf-8", newline="").write("\n".join(lines) + "\n")
 json.dump(files, open(d + "/files.json", "w", encoding="utf-8"), ensure_ascii=False)   # UTF-8 as is: \uXXXX escapes would double the body
 PY
-  ssh-keygen -Y sign -q -f "$key" -n lefttosolve-submit "$d/manifest" > /dev/null 2>&1 < /dev/null ||
-    { echo "oma: OMA_SUBMIT: ssh-keygen could not sign with $key; sending the pull request"; exit 1; }
+  # never a passphrase prompt on the terminal (ssh-keygen asks on /dev/tty whatever its stdin is: an unattended send
+  # would wait there for ever): a key that needs a passphrase signs only through ssh-agent, else the pull request
+  SSH_ASKPASS_REQUIRE=force SSH_ASKPASS=false ssh-keygen -Y sign -q -f "$key" -n lefttosolve-submit "$d/manifest" > /dev/null 2>&1 < /dev/null ||
+    { echo "oma: OMA_SUBMIT: ssh-keygen could not sign with $key (a key with a passphrase signs only through ssh-agent: ssh-add it, or set OMA_SSH_KEY to another key on your GitHub account); sending the pull request"; exit 12; }
   python3 -I -c 'import json, sys
 d = sys.argv[1]
 # the site refuses an exact copy of main, already_on_main, and answers 503 main_index_unavailable when it cannot
@@ -1203,7 +1214,7 @@ json.dump({"manifest": open(d + "/manifest", encoding="utf-8", newline="").read(
   # the site reads at most SUBMIT_BODY_MAX bytes (lib/submitcore.ts: 8 MB of files, the manifest and 2 MB): a body that
   # JSON's escaping made larger (a file of mostly newlines or backslashes) goes by pull request, as a 413 would
   if (( $(wc -c < "$d/body.json") > ${OMA_SITE_BODY_MAX:-10064000} )); then
-    echo "oma: OMA_SUBMIT: the request would be larger than the site reads; sending the pull request"; exit 1
+    echo "oma: OMA_SUBMIT: the request would be larger than the site reads; sending the pull request"; exit 12
   fi
   code=$(curl -sS -m 120 -o "$d/out.json" -w '%{http_code}' -H 'Content-Type: application/json' --data-binary @"$d/body.json" "$SITE/api/submit" 2> /dev/null) || code=000
   # the site could not check the files against main (fail closed, nothing received): kept, sent again later, never by PR
@@ -1491,8 +1502,10 @@ save_rows(sys.argv[4], rest)' \
   rm -f "$sending.expired" "$sending.release"
   n=$(grep -c . "$sending" || true)
   if (( n == 0 )); then rm -f "$sending" "$BATCH_DIR/branch" "$BATCH_DIR/commit"; echo "oma: nothing left to send in your batch"; exit 0; fi
+  site_asked=""
   if [[ ${OMA_SUBMIT:-} == site || ${OMA_SUBMIT:-} == shadow ]]; then
     rc=0; site_send "$sending" || rc=$?
+    [[ $rc == 12 ]] || site_asked=1
     # 11: the site could not check against main (503, nothing received): the batch stays (sending.tsv), no pull request
     [[ $rc == 11 ]] && die "batch kept: the site will check it against main at the next send"
     if [[ $rc == 10 || ( $rc == 0 && ${OMA_SUBMIT} == shadow ) ]]; then
@@ -1615,7 +1628,7 @@ save_rows(sys.argv[4], rest)' \
   alone=0
   if [[ -n $existing ]]; then
     [[ $ex_title == "[batch]"* ]] || alone=1
-  elif (( n == 1 )) && [[ $BATCH_ALONE != 0 && ${OMA_SUBMIT:-} != site && ${OMA_SUBMIT:-} != shadow ]]; then
+  elif (( n == 1 )) && [[ $BATCH_ALONE != 0 && -z $site_asked ]]; then
     IFS=$'\t' read -r at file blob problem lease < "$sending"
     # (a prerequisite this client knows of: sent, or left out; a catalogue problem has no statements/ file at all)
     if pre=$(prereq_of "$file") && ! git cat-file -e "$base:$pre" 2>/dev/null &&
